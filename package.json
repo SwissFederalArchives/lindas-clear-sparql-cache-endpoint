@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node index.js",
+    "test": "node --test",
     "lint": "eslint index.js lib/ eslint.config.js",
     "release": "changeset tag"
   },
