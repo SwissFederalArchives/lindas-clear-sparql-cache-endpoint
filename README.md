@@ -72,10 +72,13 @@ across datasets. It is disabled by default and enabled only on TEST in GitOps.
 Selected decisions, purge results and checkpoint writes remain visible in normal
 mode when observation is enabled. Discovery and invalidation behavior are unchanged.
 
-One extra query per run reads RDF types and HTTP/HTTPS schema.org modification
-markers for cube.link, VOID, schema.org, DCAT and Data Cube datasets, plus IRI
-subjects carrying either marker. Subjects with neither a supported type nor a
-marker are outside the inventory. Dataset content is not retained.
+One extra query per run reads supported dataset types and HTTP/HTTPS schema.org
+modification markers for cube.link, VOID, schema.org, DCAT and Data Cube datasets.
+Missing and invalid markers remain visible. Marker-only subjects without a
+supported dataset type are excluded to avoid scanning vocabulary terms and other
+unrelated resources. Losing the last supported type appears as a disappearance;
+resources never carrying a supported type are outside the inventory. Dataset
+content and unrelated RDF types are not retained.
 
 The separate S3 object `${S3_LAST_TIMESTAMP_KEY}.metadata-v1.json` stores the last
 complete baseline and observation times; use independent buckets/keys per node.
