@@ -9,6 +9,24 @@ const { getObject, getDataAsString, saveObject } = await import("./lib/s3.js");
 const currentDateTime = new Date();
 const currentDateTimeStr = currentDateTime.toISOString();
 
+const defaultModifiedDatatype = "http://www.w3.org/2001/XMLSchema#dateTime";
+const logMode = (process.env.LOG_LEVEL || "0").trim().toLowerCase();
+if (!["0", "1", "detailed", "normal", "debug", "info"].includes(logMode)) {
+  throw new Error("LOG_LEVEL must be 0 (detailed) or 1 (normal)");
+}
+const metadataObservationEnabled = process.env.METADATA_OBSERVATION_ENABLED === "true";
+const activityLogLevel = metadataObservationEnabled ? "info" : "debug";
+const detailedLogging = ["0", "detailed", "debug"].includes(logMode);
+
+// Graylog's source identifies the node; runStartedAt correlates this run's events.
+const logEvent = (event, fields = {}, level = "info") => {
+  if (level === "debug" && !detailedLogging) return;
+  const message = JSON.stringify({ level, event, runStartedAt: currentDateTimeStr, ...fields });
+  if (level === "error") console.error(message);
+  else if (level === "warn") console.warn(message);
+  else console.log(message);
+};
+
 // Get the date 1 day ago (this is the default value if no date is provided)
 const yesterday = new Date(Date.now() - 1000 * 60 * 60 * 24);
 const yesterdayStr = yesterday.toISOString();
@@ -41,24 +59,29 @@ if (s3Enabled) {
     const lastTimestamp = await getObject(s3LastTimestampKey);
     const trimmedLastTimestamp = await getDataAsString(lastTimestamp.Body, true);
     if (trimmedLastTimestamp) {
-      console.log(`Last timestamp found in S3: ${trimmedLastTimestamp}`);
+      logEvent("checkpoint_loaded", { message: `Last timestamp found in S3: ${trimmedLastTimestamp}`, checkpoint: trimmedLastTimestamp }, "debug");
       previousDateStr = trimmedLastTimestamp;
     }
   } catch (error) {
-    console.error(`Failed to get last timestamp from S3: ${error}`);
+    logEvent("checkpoint_read_failed", { message: "Failed to get last timestamp from S3:", errorName: error instanceof Error ? error.name : "UnknownError" }, "warn");
   }
 
   try {
     const simpleDateObject = await getObject(s3SimpleDateWorkaroundKey);
     const simpleDateDataTrimmed = await getDataAsString(simpleDateObject.Body, true);
     simpleDateData = JSON.parse(simpleDateDataTrimmed);
-    console.log("Simple date workaround data found in S3:");
-    console.log(simpleDateData);
+    logEvent("simple_date_state_loaded", { message: "Simple date workaround data found in S3:", entryCount: Object.keys(simpleDateData).length }, "debug");
   } catch (error) {
-    console.error(`Failed to get simple date workaround from S3: ${error}`);
+    logEvent("simple_date_state_read_failed", { message: "Failed to get simple date workaround from S3:", errorName: error instanceof Error ? error.name : "UnknownError" }, "warn");
   }
 }
 const previousDate = new Date(previousDateStr);
+logEvent("run_started", {
+  message: `Checking for cubes modified after ${previousDate.toISOString()}:`,
+  checkpoint: previousDateStr,
+  defaultModifiedDatatype,
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+});
 
 // Tell the user that some required environment variables are missing
 if (!cacheEndpoint) {
@@ -122,7 +145,9 @@ const modifiedCubes = await client.query.select(`
   ORDER BY DESC(STR(?lastModified))
 `);
 
+logEvent("discovery_completed", { datasetCount: modifiedCubes.length }, "debug");
 const entriesToClear = new Set();
+const datasetDecisions = new Map();
 
 /**
  * Add an entry to the list of entries to clear, and add the URL-encoded versions if needed.
@@ -147,12 +172,30 @@ const redactHeaders = (headers) => Object.fromEntries(
   ]),
 );
 
-console.log(`\nChecking for cubes modified after ${previousDate.toISOString()}:`);
 for (const cube of modifiedCubes) {
   const datasetValue = cube.dataset.value;
   const dateModified = cube.lastModified;
+  const logDecision = (reason, details = {}, level = "debug") => {
+    if (metadataObservationEnabled) datasetDecisions.set(datasetValue, { reason, ...details });
+    if (reason === "selected") level = activityLogLevel;
+    if (level === "debug" && !detailedLogging) return;
+    let message;
+    if (reason === "selected") message = `  - ${datasetValue} was last modified on ${modifiedDate.toISOString()}`;
+    if (reason === "missing_modification_marker") message = `  - ${datasetValue} has no dateModified value, skipping…`;
+    if (reason === "unsupported_modification_datatype") message = `  - ${datasetValue} don't have a dateTime value, skipping…`;
+    const modifiedDatatype = dateModified?.datatype?.value || null;
+    logEvent("dataset_decision", {
+      message,
+      datasetIri: datasetValue,
+      // The discovery aggregate, not necessarily the original RDF literal.
+      modifiedLiteral: dateModified?.value || null,
+      // The run record supplies the common datatype and checkpoint.
+      ...(modifiedDatatype === defaultModifiedDatatype ? {} : { modifiedDatatype }),
+      reason, ...details,
+    }, level);
+  };
   if (!dateModified) {
-    console.log(`  - ${datasetValue} has no dateModified value, skipping…`);
+    logDecision("missing_modification_marker", {}, "warn");
     continue;
   }
   let modifiedDate = new Date(dateModified.value);
@@ -161,7 +204,12 @@ for (const cube of modifiedCubes) {
   const modifiedDateDataType = dateModified.datatype.value;
   const isDateTime = modifiedDateDataType.includes("dateTime");
   if (!isDateTime) {
-    console.log(`  - ${datasetValue} don't have a dateTime value, skipping…`);
+    logDecision("unsupported_modification_datatype", {}, "warn");
+    continue;
+  }
+
+  if (Number.isNaN(modifiedDate.getTime())) {
+    logDecision("invalid_modification_timestamp", {}, "warn");
     continue;
   }
 
@@ -172,6 +220,11 @@ for (const cube of modifiedCubes) {
     modifiedDate = new Date(modifiedDate.getTime() + (1000 * 60 * 60 * 24 - 1));
     convertedFromDate = true;
   }
+
+  const decisionDetails = convertedFromDate ? {
+    parsedModifiedAt: new Date(dateModified.value).toISOString(),
+    effectiveModifiedAt: modifiedDate.toISOString(), convertedFromDate,
+  } : {};
 
   if (modifiedDate >= previousDate) {
     let toClear = false;
@@ -196,9 +249,9 @@ for (const cube of modifiedCubes) {
       addEntryToClear(datasetValue);
       toClear = true;
     }
-    if (toClear) {
-      console.log(`  - ${datasetValue} was last modified on ${modifiedDate.toISOString()}`);
-    }
+    logDecision(toClear ? "selected" : "simple_date_already_processed", decisionDetails);
+  } else {
+    logDecision("older_than_checkpoint", decisionDetails);
   }
 }
 
@@ -208,7 +261,6 @@ if (entriesToClear.size > 0) {
 }
 
 // Purge the cache entries that need to be cleared
-console.log(`\nFound ${entriesToClear.size} cache entries to clear:`);
 const entriesToClearArray = Array.from(entriesToClear);
 const promises = await Promise.allSettled(entriesToClearArray.map(async (entry) => {
   const requestHeaders = {
@@ -223,8 +275,12 @@ const promises = await Promise.allSettled(entriesToClearArray.map(async (entry) 
       redirect: "follow",
     });
     const body = await results.text();
-
-    console.log(`  - ${entry} (${results.status} ${results.statusText}):\n${body}`);
+    const invalidated = /Invalidated (\d+) objects/i.exec(body);
+    logEvent("purge_result", {
+      message: `  - ${entry} (${results.status} ${results.statusText}):${invalidated ? ` Invalidated ${invalidated[1]} objects` : ""}`,
+      tag: entry, status: results.status,
+      invalidatedObjects: invalidated ? Number(invalidated[1]) : null,
+    }, results.status === 200 ? activityLogLevel : "error");
 
     if (results.status !== 200) {
       const error = new Error(`Failed to clear cache entry ${entry}`);
@@ -251,14 +307,37 @@ const promises = await Promise.allSettled(entriesToClearArray.map(async (entry) 
   }
 }));
 
+const failedPromises = promises.filter((p) => p.status === "rejected");
+logEvent("purges_completed", {
+  message: `Found ${entriesToClearArray.length} cache entries to clear:`,
+  datasetCount: modifiedCubes.length,
+  tagCount: entriesToClearArray.length,
+  failedPurgeCount: failedPromises.length,
+});
+
 // Update the last timestamp in the S3 bucket
 if (s3Enabled) {
   await saveObject(s3LastTimestampKey, currentDateTimeStr, "text/plain");
+  logEvent("checkpoint_saved", {
+    previousCheckpoint: previousDateStr, nextCheckpoint: currentDateTimeStr,
+    failedPurgeCount: failedPromises.length,
+  }, failedPromises.length > 0 ? "error" : activityLogLevel);
   await saveObject(s3SimpleDateWorkaroundKey, JSON.stringify(simpleDateData, null, 2), "application/json");
 }
 
+// Optional inventory tracking uses separate state and cannot affect invalidation decisions.
+if (metadataObservationEnabled) {
+  if (!s3Enabled) {
+    logEvent("metadata_observation_failed", { phase: "configuration", reason: "s3_required" }, "warn");
+  } else {
+    const { observeMetadata } = await import("./lib/metadata-observer.js");
+    await observeMetadata({ endpointUrl: sparqlEndpointUrl, headers: client.headers,
+      discovery: modifiedCubes, decisions: datasetDecisions, checkpoint: previousDateStr,
+      getObject, saveObject, stateKey: `${s3LastTimestampKey}.metadata-v1.json`, logEvent });
+  }
+}
+
 // Return the right status code
-const failedPromises = promises.filter((p) => p.status === "rejected");
 if (failedPromises.length > 0) {
   console.error(`\nFailed to clear ${failedPromises.length} cache entries`);
   for (const failedPromise of failedPromises) {

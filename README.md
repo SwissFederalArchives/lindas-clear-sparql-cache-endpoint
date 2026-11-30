@@ -53,6 +53,52 @@ Using S3 allows us to trick a bit for the cases where `dateModified` returned by
 The trick makes sure that the cache is invalidated for this entry only the first time, and the day after the `dateModified` date.
 Without this trick, the cache would be invalidated every time the script runs until the day after its value.
 
+## Diagnostics
+
+`LOG_LEVEL=0` (default; aliases `detailed`, `debug`) logs every discovery decision.
+`LOG_LEVEL=1` (aliases `normal`, `info`) logs summaries, warnings and errors.
+JSON events use `runStartedAt` for correlation and Graylog's `source` for the node.
+Existing checkpoint, selection, skip and purge wording is retained in each event's
+`message` field for searches across old/new logs, without duplicate text lines.
+Verbosity filtering still applies. S3 state dumps remain counts; Varnish responses
+retain the status prefix and invalidation count rather than the full HTML body.
+The familiar "Found … cache entries to clear:" text is now on the completion
+summary, after purge results, alongside the failure count.
+Run-start events contain the checkpoint and default marker datatype; decisions
+contain the dataset IRI, returned marker, reason and any midnight adjustment.
+
+Enable `METADATA_OBSERVATION_ENABLED=true` with S3 to track metadata changes
+across datasets. It is disabled by default and enabled only on TEST in GitOps.
+Selected decisions, purge results and checkpoint writes remain visible in normal
+mode when observation is enabled. Discovery and invalidation behavior are unchanged.
+
+One extra query per run reads RDF types and HTTP/HTTPS schema.org modification
+markers for cube.link, VOID, schema.org, DCAT and Data Cube datasets, plus IRI
+subjects carrying either marker. Subjects with neither a supported type nor a
+marker are outside the inventory. Dataset content is not retained.
+
+The separate S3 object `${S3_LAST_TIMESTAMP_KEY}.metadata-v1.json` stores the last
+complete baseline and observation times; use independent buckets/keys per node.
+The first run logs each dataset once. Later `metadata_changed` events record only
+new, changed, excluded or disappearing entries, with previous/current metadata,
+checkpoint and selection decision. Metadata tuples are `[predicate, term type,
+value, datatype, language]`; unstable blank-node labels are omitted. Warnings flag
+missing/invalid markers, HTTPS-only markers and unselected changes with old markers.
+`metadata_observation_completed` reports counts, duration and the previous observation.
+
+Observation has a ten-second deadline, 8 MiB response/state limits and a 50,000-row
+limit. Failures emit `metadata_observation_failed` and retain the previous baseline;
+only S3 `NoSuchKey` starts a new one. Monitor failures and missing scheduled runs,
+and retain logs for the investigation period (30 days recommended). Retention and
+alert routing are configured separately; S3 keeps the latest baseline only.
+
+Observation time is not commit time. Discovery and observation are separate reads;
+transient changes between runs and content changes with unchanged metadata remain
+invisible. The endpoint must fail explicitly rather than silently return partial
+results. Client cancellation does not guarantee immediate server cancellation;
+measure TEST query duration before wider rollout. This does not fix missed
+invalidation or checkpoint advancement after failed purges.
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](./LICENSE) file for details.
